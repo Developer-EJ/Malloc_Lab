@@ -45,6 +45,7 @@ team_t team = {
 
 // extend 단위
 #define CHUNKSIZE 4096
+#define MAX(x, y) (((x) > (y)) ? (x) : (y))
 
 /* ALIGNMENT의 가장 가까운 배수로 올림 */
 #define ALIGN(size) (((size) + (ALIGNMENT - 1)) & ~0x7)
@@ -57,6 +58,9 @@ team_t team = {
 /* 주소 p에서 크기와 할당 여부 필드를 읽는다. */
 #define GET_SIZE(p)  (GET(p) & ~0x7) // 0x11...1000. 블록의 '크기만' 반환
 #define GET_ALLOC(p) (GET(p) & 0x1)  // 할당 비트 검사. 1이면 할당됨을 의미한다.
+
+/* 이전 블록 할당 여부 검사 */
+#define GET_PREV_ALLOC(p) (GET(p) & 0x2)
 
 /* GET / PUT : 주소 p 블록 읽기 / 적기 */ 
 #define GET(p)      (*(unsigned int *)(p))
@@ -246,18 +250,55 @@ void* extend_heap(size_t words){
  * mm_realloc - mm_malloc과 mm_free를 이용해 단순하게 구현된다.
  */
 void *mm_realloc(void *ptr, size_t size)
-{
-    void *oldptr = ptr;
-    void *newptr;
-    size_t copySize;
+{  
+    if (ptr == NULL) return mm_malloc(size);
+    if (size == 0) { mm_free(ptr); return NULL; }
 
-    newptr = mm_malloc(size);
-    if (newptr == NULL)
-        return NULL;
-    copySize = *(size_t *)((char *)oldptr - SIZE_T_SIZE);
-    if (size < copySize)
-        copySize = size;
-    memcpy(newptr, oldptr, copySize);
-    mm_free(oldptr);
-    return newptr;
+    // 요청 size 정렬
+    size_t asize;
+    if (size <= DSIZE) asize = 2 * DSIZE;
+    else asize = DSIZE * ((size + DSIZE + (DSIZE - 1)) / DSIZE);
+
+    // 현재 블록의 크기
+    size_t cur_size = GET_SIZE(HEADER_PTR(ptr));
+    // 축소 요청이면 그냥 반환
+    if (cur_size >= asize) return ptr;
+
+    // 다음 블록 정보
+    size_t next_size = GET_SIZE(HEADER_PTR(NEXT_BLOCK_PTR(ptr)));
+    int next_alloc = GET_ALLOC(HEADER_PTR(NEXT_BLOCK_PTR(ptr)));
+
+    // CASE 1: 다음 블록이 free이고 합쳐서 충분한 크기일 때
+    if (next_alloc == 0 && cur_size + next_size >= asize) {
+        // 기존 블록 free
+        PUT(HEADER_PTR(ptr), PACK(cur_size + next_size, 0));
+        PUT(FOOTER_PTR(ptr), PACK(cur_size + next_size, 0));
+        place(ptr, cur_size + next_size);
+        return ptr;
+    }
+
+    // CASE 2: 다음 블록이 에필로그라 힙을 확장해야할 때
+    if (next_size == 0) {
+        size_t extend_size = asize - cur_size;
+        
+        size_t max_size = MAX(extend_size, CHUNKSIZE);
+        if (extend_heap(max_size / WSIZE) == NULL) return NULL;
+
+        next_size = GET_SIZE(HEADER_PTR(NEXT_BLOCK_PTR(ptr)));
+
+        PUT(HEADER_PTR(ptr), PACK(cur_size + next_size, 0));
+        PUT(FOOTER_PTR(ptr), PACK(cur_size + next_size, 0));
+        place(ptr, cur_size + next_size);
+        return ptr;
+    }
+
+    // CASE 3: 다음 블록이 할당됨. 새 위치에 malloc 후 복사
+    if (next_alloc == 1){
+        void *newptr = mm_malloc(size);
+        if (newptr == NULL) return NULL;
+        memcpy(newptr, ptr, cur_size);
+        mm_free(ptr);
+        return newptr;
+    }
+
 }
