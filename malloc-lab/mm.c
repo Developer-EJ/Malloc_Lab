@@ -1,13 +1,13 @@
 /*
- * mm-naive.c - The fastest, least memory-efficient malloc package.
+ * mm-naive.c - 가장 빠르지만 메모리 효율이 가장 낮은 malloc 패키지.
  *
- * In this naive approach, a block is allocated by simply incrementing
- * the brk pointer.  A block is pure payload. There are no headers or
- * footers.  Blocks are never coalesced or reused. Realloc is
- * implemented directly using mm_malloc and mm_free.
+ * 이 단순한 방식에서는 brk 포인터를 증가시키는 것만으로 블록을 할당한다.
+ * 블록은 순수한 페이로드로만 구성되며, 헤더나 푸터가 없다.
+ * 블록은 절대 합쳐지거나 재사용되지 않는다. realloc은
+ * mm_malloc과 mm_free를 이용해 직접 구현된다.
  *
- * NOTE TO STUDENTS: Replace this header comment with your own header
- * comment that gives a high level description of your solution.
+ * 학생 참고사항: 이 헤더 주석을 본인의 솔루션에 대한
+ * 상위 수준 설명을 담은 헤더 주석으로 교체하세요.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,63 +19,231 @@
 #include "memlib.h"
 
 /*********************************************************
- * NOTE TO STUDENTS: Before you do anything else, please
- * provide your team information in the following struct.
+ * 학생 참고사항: 다른 작업을 시작하기 전에, 아래 구조체에
+ * 팀 정보를 먼저 입력해 주세요.
  ********************************************************/
 team_t team = {
-    /* Team name */
+    /* 팀 이름 */
     "ateam",
-    /* First member's full name */
+    /* 첫 번째 멤버 이름 */
     "Harry Bovik",
-    /* First member's email address */
+    /* 첫 번째 멤버 이메일 */
     "bovik@cs.cmu.edu",
-    /* Second member's full name (leave blank if none) */
+    /* 두 번째 멤버 이름 (없으면 빈칸) */
     "",
-    /* Second member's email address (leave blank if none) */
+    /* 두 번째 멤버 이메일 (없으면 빈칸) */
     ""};
 
-/* single word (4) or double word (8) alignment */
+
+// =================== 매크로 ===================
+/* 단일 워드(4) 또는 더블 워드(8) 정렬 */
 #define ALIGNMENT 8
 
-/* rounds up to the nearest multiple of ALIGNMENT */
+// block 크기 지정
+#define WSIZE 4
+#define DSIZE 8
+
+// extend 단위
+#define CHUNKSIZE 4096
+
+/* ALIGNMENT의 가장 가까운 배수로 올림 */
 #define ALIGN(size) (((size) + (ALIGNMENT - 1)) & ~0x7)
 
 #define SIZE_T_SIZE (ALIGN(sizeof(size_t)))
 
-/*
- * mm_init - initialize the malloc package.
- */
+/* 헤더 / 푸터에 넣을 비트 계산. OR 연산자 사용 */ 
+#define PACK(size, alloc) ((size) | (alloc))
+
+/* 주소 p에서 크기와 할당 여부 필드를 읽는다. */
+#define GET_SIZE(p)  (GET(p) & ~0x7) // 0x11...1000. 블록의 '크기만' 반환
+#define GET_ALLOC(p) (GET(p) & 0x1)  // 할당 비트 검사. 1이면 할당됨을 의미한다.
+
+/* GET / PUT : 주소 p 블록 읽기 / 적기 */ 
+#define GET(p)      (*(unsigned int *)(p))
+#define PUT(p, val) (*(unsigned int *)(p) = (val))
+
+/* 블록 포인터 bp로 헤더와 푸터의 주소를 계산 */
+#define HEADER_PTR(bp) ((char *)(bp) - WSIZE)
+#define FOOTER_PTR(bp) ((char *)(bp) + GET_SIZE(HEADER_PTR(bp)) - DSIZE)
+
+/* 블록 포인터 bp로 다음 블록과 이전 블록의 주소 계산*/
+#define NEXT_BLOCK_PTR(bp) ((char *)(bp) + GET_SIZE(((char *)(bp) - WSIZE)))
+// GET_SIZE(((char *)(bp) - DSIZE)) 로 이전 블록의 푸터에 접근 후 사이즈 계산
+#define PREV_BLOCK_PTR(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
+
+// ==============================================
+
+/* 함수, 변수 선언 */
+int mm_init(void);
+void mm_free(void *ptr);
+void* mm_coalesce(void *ptr);
+void* extend_heap(size_t words);
+void *find_fit(size_t size);
+void place(void *ptr, size_t size);
+
+char* heap_pointer;
+
+
+
+/* mm_init - 새로운 힙 메모리를 초기화한다. */
 int mm_init(void)
 {
+    // 힙 포인터 초기화
+    if ((heap_pointer = mem_sbrk(4*WSIZE)) == (void *) -1) return -1;
+
+    PUT(heap_pointer, PACK(0, 0)); // 패딩
+    PUT(heap_pointer + WSIZE, PACK(DSIZE, 1)); // 프롤로그 헤더
+    PUT(heap_pointer + 2*WSIZE, PACK(DSIZE, 1)); // 프롤로그 푸터
+    PUT(heap_pointer + 3*WSIZE, PACK(0, 1)); // 에필로그 헤더
+
+    heap_pointer += 2*WSIZE;  // 프롤로그 푸터 위치를 가리키도록 이동
+
+    if (extend_heap(CHUNKSIZE/WSIZE) == NULL) return -1;
     return 0;
 }
 
 /*
- * mm_malloc - Allocate a block by incrementing the brk pointer.
- *     Always allocate a block whose size is a multiple of the alignment.
+ * mm_malloc - brk 포인터를 증가시켜 블록을 할당한다.
+ *     항상 정렬 크기의 배수인 블록을 할당한다.
  */
 void *mm_malloc(size_t size)
 {
-    int newsize = ALIGN(size + SIZE_T_SIZE);
-    void *p = mem_sbrk(newsize);
-    if (p == (void *)-1)
-        return NULL;
-    else
-    {
-        *(size_t *)p = size;
-        return (void *)((char *)p + SIZE_T_SIZE);
+    size_t asize; // 할당할 블록 크기 조정
+    char *ptr;
+
+    // 크기가 0이면 NULL 리턴
+    if (size == 0) return NULL;
+
+    // 정렬을 위해 할당할 블록 크기 조정
+    if (size <= DSIZE) asize = 2*DSIZE;
+    else asize = DSIZE * ((size + DSIZE + (DSIZE -1)) / DSIZE);
+
+    // 적합한 블록을 first fit 방식으로 탐색 후, 배치
+    if ((ptr = find_fit(asize)) != NULL){
+        place(ptr, asize);
+        return ptr;
+    }
+
+    // 만약 적합한 블록을 찾지 못했으면 extend_heap
+    // asize가 CHUNKSIZE보다 크면 asize만큼 확장
+    size_t extendsize = (asize > CHUNKSIZE) ? asize : CHUNKSIZE;
+    if ((ptr = extend_heap(extendsize / WSIZE)) == NULL) return NULL;
+    place(ptr, asize);
+    return ptr;
+}
+
+/* size가 들어갈 수 있는 블록을 찾는다. 일단은 first fit 방식으로 구현 */
+void *find_fit(size_t size){
+    char* ptr = heap_pointer;
+    // 처음부터 에필로그까지 탐색
+    while(GET_SIZE(HEADER_PTR(ptr)) != 0){
+        if(GET_ALLOC(HEADER_PTR(ptr)) == 0 && GET_SIZE(HEADER_PTR(ptr)) >= size){
+            return ptr; // 적합한 블록 찾으면 반환
+        }
+        ptr = NEXT_BLOCK_PTR(ptr); // 다음 블록으로 이동
+    }
+    return NULL; // 적합한 블록 없음
+}
+
+/* ptr에 size만큼 할당 */
+void place(void *ptr, size_t size){
+    // 현재 블록의 크기
+    size_t cur_size = GET_SIZE(HEADER_PTR(ptr));
+    // 남는 공간의 크기
+    size_t rest_size = cur_size - size;
+    
+    // 남는 공간이 최소 블록 크기 이상이면 split
+    if ((rest_size) >= 2 * DSIZE) {
+        // 앞부분: 요청 크기만큼 할당
+        PUT(HEADER_PTR(ptr), PACK(size, 1));
+        PUT(FOOTER_PTR(ptr), PACK(size, 1));
+        // 뒷부분: 나머지를 새 free 블록으로
+        void *next = NEXT_BLOCK_PTR(ptr);
+        PUT(HEADER_PTR(next), PACK(rest_size, 0));
+        PUT(FOOTER_PTR(next), PACK(rest_size, 0));
+    } else {
+        // 남는 공간이 너무 작으면 통째로 할당
+        PUT(HEADER_PTR(ptr), PACK(cur_size, 1));
+        PUT(FOOTER_PTR(ptr), PACK(cur_size, 1));
     }
 }
 
-/*
- * mm_free - Freeing a block does nothing.
- */
+/* mm_free - 블럭의 할당 비트를 0으로 만들고, 양 옆 블록과 연결을 시도한다. */
 void mm_free(void *ptr)
 {
+    // 1. 헤더와 푸터의 할당 비트를 0으로 만든다.
+    char* header = HEADER_PTR(ptr);
+    char* footer = FOOTER_PTR(ptr);
+    // 할당 비트만 0으로 변경
+    PUT(header, PACK(GET_SIZE(header), 0));
+    PUT(footer, PACK(GET_SIZE(footer), 0));
+    
+    // 2. coalesce 시도
+    mm_coalesce(ptr);
+}
+
+/* ptr 주소의 양 옆 메모리를 보고, 연결을 시도한다. */ 
+void* mm_coalesce(void *ptr){
+    // 이전/다음 블록 헤더 주소
+    char* prev_head = HEADER_PTR(PREV_BLOCK_PTR(ptr));
+    char* next_head = HEADER_PTR(NEXT_BLOCK_PTR(ptr));
+    
+    // 현재 블록 크기 저장
+    size_t size = GET_SIZE(HEADER_PTR(ptr));
+
+    // 이전/다음 블록 할당 여부
+    unsigned int prev_alloc = GET_ALLOC(prev_head);
+    unsigned int next_alloc = GET_ALLOC(next_head);
+
+    // Case 1: 양 옆이 할당되어 있을 때
+    if (prev_alloc && next_alloc) return ptr;
+    // Case 2: 이전 메모리 할당, 다음 메모리만 free
+    if (prev_alloc && !next_alloc){
+        size += GET_SIZE(next_head);
+        PUT(HEADER_PTR(ptr), PACK(size, 0));
+        PUT(FOOTER_PTR(ptr), PACK(size, 0));
+        return ptr;
+    }
+    // Case 3: 이전 메모리 free, 다음 메모리만 할당
+    if (!prev_alloc && next_alloc){
+        size += GET_SIZE(prev_head);
+        PUT(HEADER_PTR(PREV_BLOCK_PTR(ptr)), PACK(size, 0));  
+        PUT(FOOTER_PTR(ptr), PACK(size, 0));  
+        return PREV_BLOCK_PTR(ptr); // 블록 포인터를 이전 블록으로 옮기기
+    }
+    // Case 4: 이전, 다음 메모리 둘 다 free
+    if (!prev_alloc && !next_alloc){
+    size = size + GET_SIZE(prev_head) + GET_SIZE(next_head);
+    PUT(HEADER_PTR(PREV_BLOCK_PTR(ptr)), PACK(size, 0));
+    PUT(FOOTER_PTR(NEXT_BLOCK_PTR(ptr)), PACK(size, 0));
+    return PREV_BLOCK_PTR(ptr); // 블록 포인터를 이전 블록으로 옮기기
+    }
+}
+/* 힙 크기를 늘리는 메서드. words만큼의 블록을 추가한다. */
+void* extend_heap(size_t words){
+    char *ptr;
+    size_t size;
+
+    // 정렬 - 홀수 워드면 +1 해서 짝수로 맞추기.
+    size = (words % 2) ? (words + 1) * WSIZE : words * WSIZE;
+
+    if ((ptr = mem_sbrk(size)) == (void *)-1)
+        return NULL;
+
+    // 새 free 블록 헤더/푸터 설정
+    // 기존 에필로그를 덮어 씌운다.
+    PUT(ptr - WSIZE, PACK(size, 0));
+    PUT(ptr - WSIZE + size - WSIZE, PACK(size, 0));
+
+    // 새 에필로그 헤더
+    PUT(ptr - WSIZE + size, PACK(0, 1));
+
+    // 이전 블록이 free였으면 합치기
+    return mm_coalesce(ptr);
 }
 
 /*
- * mm_realloc - Implemented simply in terms of mm_malloc and mm_free
+ * mm_realloc - mm_malloc과 mm_free를 이용해 단순하게 구현된다.
  */
 void *mm_realloc(void *ptr, size_t size)
 {
