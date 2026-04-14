@@ -98,9 +98,10 @@ void* find_fit(size_t size);
 void place(void *ptr, size_t size);
 void add_freelist(void *bp);
 void remove_freelist(void *bp);
+int  get_class(size_t size);
 
 char *heap_pointer;
-char *free_list_ptr;
+// char *free_list_ptr; explicit
 char *seg_list_ptr[NUM_CLASSES];
 
 
@@ -117,8 +118,9 @@ int mm_init(void)
     PUT(heap_pointer + 3*WSIZE, PACK(0, 1)); // 에필로그 헤더
 
     heap_pointer += 2*WSIZE;  // 프롤로그 푸터 위치를 가리키도록 이동
-    free_list_ptr = NULL; // free list 포인터
-
+    for (int i = 0; i < NUM_CLASSES; i++) {
+        seg_list_ptr[i] = NULL;
+    }
     if (extend_heap(CHUNKSIZE/WSIZE) == NULL) return -1;
     return 0;
 }
@@ -153,14 +155,22 @@ void *mm_malloc(size_t size)
     return ptr;
 }
 
-/* free_list를 first fit으로 탐색. */
+/* 각 class를 first fit으로 탐색. */
 void *find_fit(size_t size) {
-    char *ptr = free_list_ptr;
-    while (ptr != NULL) {
-        if (GET_SIZE(HEADER_PTR(ptr)) >= size)
-            return ptr;
+    // 1. 요청 크기에 맞는 클래스부터 시작
+    int i = get_class(size);
+    // 2. 가능한 클래스부터 올라가면서 탐색
+    while (i < NUM_CLASSES){
+        char* ptr = seg_list_ptr[i];
+        // first-fit
+        while (ptr != NULL) {
+        if (GET_SIZE(HEADER_PTR(ptr)) >= size) return ptr;
         ptr = SUCC_BLOCK(ptr);
+        }
+        // 3. 없으면 다음 클래스로
+        i++;
     }
+    // 4. 끝까지 없으면 NULL
     return NULL;
 }
 
@@ -355,17 +365,16 @@ void *mm_realloc(void *ptr, size_t size)
     return newptr;
 }
 
-
 void add_freelist(void* ptr){
     // 1. 새로운 블록 주소 ptr의 SUCC, PRED 갱신
-    SUCC_BLOCK(ptr) = free_list_ptr;
+    SUCC_BLOCK(ptr) = seg_list_ptr;
     PRED_BLOCK(ptr) = NULL;
     // 2. 이전 free_list_ptr의 PRED_BLOCK을 ptr로 갱신
-    if (free_list_ptr != NULL){
-        PRED_BLOCK(free_list_ptr) = ptr;
+    if (seg_list_ptr[get_class(GET_SIZE(HEADER_PTR(ptr)))] != NULL){
+        PRED_BLOCK(seg_list_ptr[get_class(GET_SIZE(HEADER_PTR(ptr)))]) = ptr;
     }
     // 3. 새로운 free_list_ptr을 ptr로 갱신
-    free_list_ptr = ptr;
+    seg_list_ptr[get_class(GET_SIZE(HEADER_PTR(ptr)))] = ptr;
 }
 
 void remove_freelist(void *ptr) {
@@ -373,8 +382,20 @@ void remove_freelist(void *ptr) {
         SUCC_BLOCK(PRED_BLOCK(ptr)) = SUCC_BLOCK(ptr);
     // 맨 앞 제거 시 헤드 갱신
     else
-        free_list_ptr = SUCC_BLOCK(ptr);  
+        seg_list_ptr[get_class(GET_SIZE(HEADER_PTR(ptr)))] = SUCC_BLOCK(ptr);  
 
     if (SUCC_BLOCK(ptr) != NULL)
         PRED_BLOCK(SUCC_BLOCK(ptr)) = PRED_BLOCK(ptr);
+}
+
+/* 블록 크기를 받아 해당 segregated list의 클래스 인덱스를 반환 */
+int get_class(size_t size) {
+    int i = 0;
+    size_t boundary = 3 * DSIZE;   // 클래스 0 상한: 24바이트
+    while (i < NUM_CLASSES - 1) {
+        if (size <= boundary) return i;
+        boundary = boundary * 2;            // 2배씩 증가
+        i++;
+    }
+    return NUM_CLASSES - 1;        // 모든 상한을 넘으면 마지막 클래스
 }
