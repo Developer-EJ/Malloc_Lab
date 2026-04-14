@@ -71,6 +71,19 @@ team_t team = {
 // GET_SIZE(((char *)(bp) - DSIZE)) 로 이전 블록의 푸터에 접근 후 사이즈 계산
 #define PREV_BLOCK_PTR(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
 
+/* ====== 명시적 가용리스트 전용 ====== */
+// 포인터 읽기/쓰기
+#define GET_PTR(p) (*(unsigned long *)(p))
+#define PUT_PTR(p, val) (*(unsigned long *)(p) = (unsigned long)(val))
+
+// free 블록 내 PRED/SUCC 접근
+#define PRED_PTR(bp) ((char *)(bp))
+#define SUCC_PTR(bp) ((char *)(bp) + DSIZE)
+
+#define PRED_BLOCK(bp) (*(char **)(PRED_PTR(bp)))
+#define SUCC_BLOCK(bp) (*(char **)(SUCC_PTR(bp)))
+
+
 // ==============================================
 
 /* 함수, 변수 선언 */
@@ -78,11 +91,13 @@ int mm_init(void);
 void mm_free(void *ptr);
 void* mm_coalesce(void *ptr);
 void* extend_heap(size_t words);
-void *find_fit(size_t size);
+void* find_fit(size_t size);
 void place(void *ptr, size_t size);
+void add_freelist(void *bp);
+void remove_freelist(void *bp);
 
-char* heap_pointer;
-
+char *heap_pointer;
+char *free_list_ptr;
 
 
 /* mm_init - 새로운 힙 메모리를 초기화한다. */
@@ -97,6 +112,7 @@ int mm_init(void)
     PUT(heap_pointer + 3*WSIZE, PACK(0, 1)); // 에필로그 헤더
 
     heap_pointer += 2*WSIZE;  // 프롤로그 푸터 위치를 가리키도록 이동
+    free_list_ptr = NULL; // free list 포인터
 
     if (extend_heap(CHUNKSIZE/WSIZE) == NULL) return -1;
     return 0;
@@ -115,7 +131,7 @@ void *mm_malloc(size_t size)
     if (size == 0) return NULL;
 
     // 정렬을 위해 할당할 블록 크기 조정
-    if (size <= DSIZE) asize = 2*DSIZE;
+    if (size <= 2 * DSIZE) asize = 3 * DSIZE;
     else asize = DSIZE * ((size + DSIZE + (DSIZE -1)) / DSIZE);
 
     // 적합한 블록을 first fit 방식으로 탐색 후, 배치
@@ -132,17 +148,15 @@ void *mm_malloc(size_t size)
     return ptr;
 }
 
-/* size가 들어갈 수 있는 블록을 찾는다. 일단은 first fit 방식으로 구현 */
-void *find_fit(size_t size){
-    char* ptr = heap_pointer;
-    // 처음부터 에필로그까지 탐색
-    while(GET_SIZE(HEADER_PTR(ptr)) != 0){
-        if(GET_ALLOC(HEADER_PTR(ptr)) == 0 && GET_SIZE(HEADER_PTR(ptr)) >= size){
-            return ptr; // 적합한 블록 찾으면 반환
-        }
-        ptr = NEXT_BLOCK_PTR(ptr); // 다음 블록으로 이동
+/* free_list를 first fit으로 탐색. */
+void *find_fit(size_t size) {
+    char *ptr = free_list_ptr;
+    while (ptr != NULL) {
+        if (GET_SIZE(HEADER_PTR(ptr)) >= size)
+            return ptr;
+        ptr = SUCC_BLOCK(ptr);
     }
-    return NULL; // 적합한 블록 없음
+    return NULL;
 }
 
 /* ptr에 size만큼 할당 */
@@ -153,18 +167,21 @@ void place(void *ptr, size_t size){
     size_t rest_size = cur_size - size;
     
     // 남는 공간이 최소 블록 크기 이상이면 split
-    if ((rest_size) >= 2 * DSIZE) {
+    if ((rest_size) >= 3 * DSIZE) {
         // 앞부분: 요청 크기만큼 할당
         PUT(HEADER_PTR(ptr), PACK(size, 1));
         PUT(FOOTER_PTR(ptr), PACK(size, 1));
+        remove_freelist(ptr);
         // 뒷부분: 나머지를 새 free 블록으로
         void *next = NEXT_BLOCK_PTR(ptr);
         PUT(HEADER_PTR(next), PACK(rest_size, 0));
         PUT(FOOTER_PTR(next), PACK(rest_size, 0));
+        add_freelist(next);
     } else {
         // 남는 공간이 너무 작으면 통째로 할당
         PUT(HEADER_PTR(ptr), PACK(cur_size, 1));
         PUT(FOOTER_PTR(ptr), PACK(cur_size, 1));
+        remove_freelist(ptr);
     }
 }
 
@@ -196,27 +213,41 @@ void* mm_coalesce(void *ptr){
     unsigned int next_alloc = GET_ALLOC(next_head);
 
     // Case 1: 양 옆이 할당되어 있을 때
-    if (prev_alloc && next_alloc) return ptr;
-    // Case 2: 이전 메모리 할당, 다음 메모리만 free
-    if (prev_alloc && !next_alloc){
+    if (prev_alloc == 1 && next_alloc == 1){
+        add_freelist(ptr);
+        return ptr;
+    }
+    // Case 2: next만 free
+    if (prev_alloc == 1 && next_alloc == 0){
+        remove_freelist(NEXT_BLOCK_PTR(ptr));
         size += GET_SIZE(next_head);
         PUT(HEADER_PTR(ptr), PACK(size, 0));
         PUT(FOOTER_PTR(ptr), PACK(size, 0));
+        add_freelist(ptr);
         return ptr;
     }
-    // Case 3: 이전 메모리 free, 다음 메모리만 할당
-    if (!prev_alloc && next_alloc){
-        size += GET_SIZE(prev_head);
-        PUT(HEADER_PTR(PREV_BLOCK_PTR(ptr)), PACK(size, 0));  
-        PUT(FOOTER_PTR(ptr), PACK(size, 0));  
-        return PREV_BLOCK_PTR(ptr); // 블록 포인터를 이전 블록으로 옮기기
+   // Case 3: prev만 free
+    if (!prev_alloc && next_alloc) {
+        ptr = PREV_BLOCK_PTR(ptr); 
+        remove_freelist(ptr);
+        size += GET_SIZE(HEADER_PTR(ptr));
+        PUT(HEADER_PTR(ptr), PACK(size, 0));
+        PUT(FOOTER_PTR(ptr), PACK(size, 0));
+        // 합산 한 새 크기의 free 블록을 리스트에 추가
+        add_freelist(ptr);
+        return ptr;
     }
-    // Case 4: 이전, 다음 메모리 둘 다 free
-    if (!prev_alloc && !next_alloc){
-    size = size + GET_SIZE(prev_head) + GET_SIZE(next_head);
-    PUT(HEADER_PTR(PREV_BLOCK_PTR(ptr)), PACK(size, 0));
-    PUT(FOOTER_PTR(NEXT_BLOCK_PTR(ptr)), PACK(size, 0));
-    return PREV_BLOCK_PTR(ptr); // 블록 포인터를 이전 블록으로 옮기기
+
+    // Case 4: 양 옆 다 free
+    if (!prev_alloc && !next_alloc) {
+        remove_freelist(NEXT_BLOCK_PTR(ptr));
+        ptr = PREV_BLOCK_PTR(ptr);  
+        remove_freelist(ptr);
+        size += GET_SIZE(HEADER_PTR(ptr)) + GET_SIZE(next_head);
+        PUT(HEADER_PTR(ptr), PACK(size, 0));
+        PUT(FOOTER_PTR(ptr), PACK(size, 0));  
+        add_freelist(ptr);
+        return ptr;
     }
 }
 /* 힙 크기를 늘리는 메서드. words만큼의 블록을 추가한다. */
@@ -260,4 +291,27 @@ void *mm_realloc(void *ptr, size_t size)
     memcpy(newptr, oldptr, copySize);
     mm_free(oldptr);
     return newptr;
+}
+
+void add_freelist(void* ptr){
+    // 1. 새로운 블록 주소 ptr의 SUCC, PRED 갱신
+    SUCC_BLOCK(ptr) = free_list_ptr;
+    PRED_BLOCK(ptr) = NULL;
+    // 2. 이전 free_list_ptr의 PRED_BLOCK을 ptr로 갱신
+    if (free_list_ptr != NULL){
+        PRED_BLOCK(free_list_ptr) = ptr;
+    }
+    // 3. 새로운 free_list_ptr을 ptr로 갱신
+    free_list_ptr = ptr;
+}
+
+void remove_freelist(void *ptr) {
+    if (PRED_BLOCK(ptr) != NULL)
+        SUCC_BLOCK(PRED_BLOCK(ptr)) = SUCC_BLOCK(ptr);
+    // 맨 앞 제거 시 헤드 갱신
+    else
+        free_list_ptr = SUCC_BLOCK(ptr);  
+
+    if (SUCC_BLOCK(ptr) != NULL)
+        PRED_BLOCK(SUCC_BLOCK(ptr)) = PRED_BLOCK(ptr);
 }
