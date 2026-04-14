@@ -51,6 +51,7 @@ team_t team = {
 
 #define SIZE_T_SIZE (ALIGN(sizeof(size_t)))
 
+#define MAX(x, y) (((x) > (y)) ? (x) : (y))
 /* 헤더 / 푸터에 넣을 비트 계산. OR 연산자 사용 */ 
 #define PACK(size, alloc) ((size) | (alloc))
 
@@ -71,7 +72,7 @@ team_t team = {
 // GET_SIZE(((char *)(bp) - DSIZE)) 로 이전 블록의 푸터에 접근 후 사이즈 계산
 #define PREV_BLOCK_PTR(bp) ((char *)(bp) - GET_SIZE(((char *)(bp) - DSIZE)))
 
-/* ====== 명시적 가용리스트 전용 ====== */
+/* ====== 명시적 가용 리스트 전용 ====== */
 // 포인터 읽기/쓰기
 #define GET_PTR(p) (*(unsigned long *)(p))
 #define PUT_PTR(p, val) (*(unsigned long *)(p) = (unsigned long)(val))
@@ -83,6 +84,8 @@ team_t team = {
 #define PRED_BLOCK(bp) (*(char **)(PRED_PTR(bp)))
 #define SUCC_BLOCK(bp) (*(char **)(SUCC_PTR(bp)))
 
+/* ====== 분리 가용 리스트 전용 ====== */
+#define NUM_CLASSES 14
 
 // ==============================================
 
@@ -98,6 +101,8 @@ void remove_freelist(void *bp);
 
 char *heap_pointer;
 char *free_list_ptr;
+char *seg_list_ptr[NUM_CLASSES];
+
 
 
 /* mm_init - 새로운 힙 메모리를 초기화한다. */
@@ -278,20 +283,78 @@ void* extend_heap(size_t words){
  */
 void *mm_realloc(void *ptr, size_t size)
 {
-    void *oldptr = ptr;
-    void *newptr;
-    size_t copySize;
+    if (ptr == NULL) return mm_malloc(size);
+    if (size == 0) { mm_free(ptr); return NULL; }
 
-    newptr = mm_malloc(size);
-    if (newptr == NULL)
-        return NULL;
-    copySize = *(size_t *)((char *)oldptr - SIZE_T_SIZE);
-    if (size < copySize)
-        copySize = size;
-    memcpy(newptr, oldptr, copySize);
-    mm_free(oldptr);
+    // 요청 size 정렬 (explicit: PRED/SUCC 공간 필요로 최소 3*DSIZE)
+    size_t asize;
+    if (size <= 2 * DSIZE) asize = 3 * DSIZE;
+    else asize = DSIZE * ((size + DSIZE + (DSIZE - 1)) / DSIZE);
+
+    // 현재 블록의 크기
+    size_t cur_size = GET_SIZE(HEADER_PTR(ptr));
+    // 축소 요청이면 그냥 반환
+    if (cur_size >= asize) return ptr;
+
+    // 다음 블록 정보
+    void *next_bp = NEXT_BLOCK_PTR(ptr);
+    size_t next_size = GET_SIZE(HEADER_PTR(next_bp));
+    int next_alloc = GET_ALLOC(HEADER_PTR(next_bp));
+
+    // CASE 1: 다음 블록이 free이고 합쳐서 충분한 크기일 때
+    if (next_alloc == 0 && cur_size + next_size >= asize) {
+        size_t total = cur_size + next_size;
+        // next를 free list에서 제거
+        remove_freelist(next_bp);
+        if (total - asize >= 3 * DSIZE) {
+            // split: 앞부분 할당, 뒷부분 새 free 블록으로
+            PUT(HEADER_PTR(ptr), PACK(asize, 1));
+            PUT(FOOTER_PTR(ptr), PACK(asize, 1));
+            void *split = NEXT_BLOCK_PTR(ptr);
+            PUT(HEADER_PTR(split), PACK(total - asize, 0));
+            PUT(FOOTER_PTR(split), PACK(total - asize, 0));
+            add_freelist(split);
+        } else {
+            // 통째로 할당
+            PUT(HEADER_PTR(ptr), PACK(total, 1));
+            PUT(FOOTER_PTR(ptr), PACK(total, 1));
+        }
+        return ptr;
+    }
+
+    // CASE 2: 다음 블록이 에필로그라 힙을 확장해야 할 때
+    if (next_size == 0) {
+        size_t extend_size = asize - cur_size ;
+        if (extend_heap(extend_size / WSIZE) == NULL) return NULL;
+
+        // extend_heap 내부 coalesce가 새 블록을 free list에 추가했으므로 꺼냄
+        next_bp = NEXT_BLOCK_PTR(ptr);
+        size_t next_size_new = GET_SIZE(HEADER_PTR(next_bp));
+        remove_freelist(next_bp);
+
+        size_t total = cur_size + next_size_new;
+        if (total - asize >= 3 * DSIZE) {
+            PUT(HEADER_PTR(ptr), PACK(asize, 1));
+            PUT(FOOTER_PTR(ptr), PACK(asize, 1));
+            void *split = NEXT_BLOCK_PTR(ptr);
+            PUT(HEADER_PTR(split), PACK(total - asize, 0));
+            PUT(FOOTER_PTR(split), PACK(total - asize, 0));
+            add_freelist(split);
+        } else {
+            PUT(HEADER_PTR(ptr), PACK(total, 1));
+            PUT(FOOTER_PTR(ptr), PACK(total, 1));
+        }
+        return ptr;
+    }
+
+    // CASE 3: 다음 블록이 할당됨. 새 위치에 malloc 후 복사
+    void *newptr = mm_malloc(size);
+    if (newptr == NULL) return NULL;
+    memcpy(newptr, ptr, cur_size - DSIZE);  // 페이로드만 복사
+    mm_free(ptr);
     return newptr;
 }
+
 
 void add_freelist(void* ptr){
     // 1. 새로운 블록 주소 ptr의 SUCC, PRED 갱신
