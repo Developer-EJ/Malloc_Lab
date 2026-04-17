@@ -60,7 +60,9 @@ team_t team = {
 #define GET_ALLOC(p) (GET(p) & 0x1)  // 할당 비트 검사. 1이면 할당됨을 의미한다.
 
 /* 이전 블록 할당 여부 검사 */
-#define GET_PREV_ALLOC(p) (GET(p) & 0x2)
+#define GET_PREV_ALLOC(p)   (GET(p) & 0x2)
+#define SET_PREV_ALLOC(p)   (PUT(p, GET(p) | 0x2))
+#define CLEAR_PREV_ALLOC(p) (PUT(p, GET(p) & ~0x2))
 
 /* GET / PUT : 주소 p 블록 읽기 / 적기 */ 
 #define GET(p)      (*(unsigned int *)(p))
@@ -98,7 +100,7 @@ int mm_init(void)
     PUT(heap_pointer, PACK(0, 0)); // 패딩
     PUT(heap_pointer + WSIZE, PACK(DSIZE, 1)); // 프롤로그 헤더
     PUT(heap_pointer + 2*WSIZE, PACK(DSIZE, 1)); // 프롤로그 푸터
-    PUT(heap_pointer + 3*WSIZE, PACK(0, 1)); // 에필로그 헤더
+    PUT(heap_pointer + 3*WSIZE, PACK(0, 1) | 0x2); // 에필로그 헤더 (PREV_ALLOC=1: 프롤로그 할당됨)
 
     heap_pointer += 2*WSIZE;  // 프롤로그 푸터 위치를 가리키도록 이동
 
@@ -119,8 +121,9 @@ void *mm_malloc(size_t size)
     if (size == 0) return NULL;
 
     // 정렬을 위해 할당할 블록 크기 조정
+    // alloc 블록 footer 없음 → 오버헤드 WSIZE(헤더만)
     if (size <= DSIZE) asize = 2*DSIZE;
-    else asize = DSIZE * ((size + DSIZE + (DSIZE -1)) / DSIZE);
+    else asize = DSIZE * ((size + WSIZE + (DSIZE -1)) / DSIZE);
 
     // 적합한 블록을 first fit 방식으로 탐색 후, 배치
     if ((ptr = find_fit(asize)) != NULL){
@@ -151,76 +154,78 @@ void *find_fit(size_t size){
 
 /* ptr에 size만큼 할당 */
 void place(void *ptr, size_t size){
-    // 현재 블록의 크기
     size_t cur_size = GET_SIZE(HEADER_PTR(ptr));
-    // 남는 공간의 크기
     size_t rest_size = cur_size - size;
-    
-    // 남는 공간이 최소 블록 크기 이상이면 split
-    if ((rest_size) >= 2 * DSIZE) {
-        // 앞부분: 요청 크기만큼 할당
-        PUT(HEADER_PTR(ptr), PACK(size, 1));
-        PUT(FOOTER_PTR(ptr), PACK(size, 1));
-        // 뒷부분: 나머지를 새 free 블록으로
+    unsigned int prev_alloc_bit = GET_PREV_ALLOC(HEADER_PTR(ptr));
+
+    if (rest_size >= 2 * DSIZE) {
+        // 앞부분: 할당 블록 (footer 없음, PREV_ALLOC 보존)
+        PUT(HEADER_PTR(ptr), PACK(size, 1) | prev_alloc_bit);
+        // 뒷부분: free 블록 (header + footer, PREV_ALLOC=1)
         void *next = NEXT_BLOCK_PTR(ptr);
-        PUT(HEADER_PTR(next), PACK(rest_size, 0));
+        PUT(HEADER_PTR(next), PACK(rest_size, 0) | 0x2);
         PUT(FOOTER_PTR(next), PACK(rest_size, 0));
     } else {
-        // 남는 공간이 너무 작으면 통째로 할당
-        PUT(HEADER_PTR(ptr), PACK(cur_size, 1));
-        PUT(FOOTER_PTR(ptr), PACK(cur_size, 1));
+        // 통째로 할당 (footer 없음), 다음 블록에 PREV_ALLOC=1 표시
+        PUT(HEADER_PTR(ptr), PACK(cur_size, 1) | prev_alloc_bit);
+        SET_PREV_ALLOC(HEADER_PTR(NEXT_BLOCK_PTR(ptr)));
     }
 }
 
 /* mm_free - 블럭의 할당 비트를 0으로 만들고, 양 옆 블록과 연결을 시도한다. */
 void mm_free(void *ptr)
 {
-    // 1. 헤더와 푸터의 할당 비트를 0으로 만든다.
     char* header = HEADER_PTR(ptr);
-    char* footer = FOOTER_PTR(ptr);
-    // 할당 비트만 0으로 변경
-    PUT(header, PACK(GET_SIZE(header), 0));
-    PUT(footer, PACK(GET_SIZE(footer), 0));
-    
-    // 2. coalesce 시도
+    size_t size = GET_SIZE(header);
+    unsigned int prev_alloc_bit = GET_PREV_ALLOC(header);
+
+    // free 블록은 header + footer 모두 작성
+    PUT(header, PACK(size, 0) | prev_alloc_bit);
+    PUT(FOOTER_PTR(ptr), PACK(size, 0));
+    // 다음 블록의 PREV_ALLOC 비트 클리어
+    CLEAR_PREV_ALLOC(HEADER_PTR(NEXT_BLOCK_PTR(ptr)));
+
     mm_coalesce(ptr);
 }
 
-/* ptr 주소의 양 옆 메모리를 보고, 연결을 시도한다. */ 
+/* ptr 주소의 양 옆 메모리를 보고, 연결을 시도한다. */
 void* mm_coalesce(void *ptr){
-    // 이전/다음 블록 헤더 주소
-    char* prev_head = HEADER_PTR(PREV_BLOCK_PTR(ptr));
+    // 이전 블록 할당 여부: 헤더의 PREV_ALLOC 비트 사용 (alloc 블록 footer 없으므로)
+    unsigned int prev_alloc = GET_PREV_ALLOC(HEADER_PTR(ptr));
     char* next_head = HEADER_PTR(NEXT_BLOCK_PTR(ptr));
-    
-    // 현재 블록 크기 저장
-    size_t size = GET_SIZE(HEADER_PTR(ptr));
-
-    // 이전/다음 블록 할당 여부
-    unsigned int prev_alloc = GET_ALLOC(prev_head);
     unsigned int next_alloc = GET_ALLOC(next_head);
+    size_t size = GET_SIZE(HEADER_PTR(ptr));
+    unsigned int cur_prev_alloc = GET_PREV_ALLOC(HEADER_PTR(ptr));
 
-    // Case 1: 양 옆이 할당되어 있을 때
+    // Case 1: 양 옆 할당
     if (prev_alloc && next_alloc) return ptr;
-    // Case 2: 이전 메모리 할당, 다음 메모리만 free
+
+    // Case 2: 이전 할당, 다음 free
     if (prev_alloc && !next_alloc){
         size += GET_SIZE(next_head);
-        PUT(HEADER_PTR(ptr), PACK(size, 0));
+        PUT(HEADER_PTR(ptr), PACK(size, 0) | cur_prev_alloc);
         PUT(FOOTER_PTR(ptr), PACK(size, 0));
         return ptr;
     }
-    // Case 3: 이전 메모리 free, 다음 메모리만 할당
+
+    // Case 3: 이전 free, 다음 할당 (이전이 free이므로 footer 존재 → PREV_BLOCK_PTR 안전)
     if (!prev_alloc && next_alloc){
-        size += GET_SIZE(prev_head);
-        PUT(HEADER_PTR(PREV_BLOCK_PTR(ptr)), PACK(size, 0));  
-        PUT(FOOTER_PTR(ptr), PACK(size, 0));  
-        return PREV_BLOCK_PTR(ptr); // 블록 포인터를 이전 블록으로 옮기기
+        void *prev_bp = PREV_BLOCK_PTR(ptr);
+        unsigned int prev_prev_alloc = GET_PREV_ALLOC(HEADER_PTR(prev_bp));
+        size += GET_SIZE(HEADER_PTR(prev_bp));
+        PUT(HEADER_PTR(prev_bp), PACK(size, 0) | prev_prev_alloc);
+        PUT(FOOTER_PTR(ptr), PACK(size, 0));
+        return prev_bp;
     }
-    // Case 4: 이전, 다음 메모리 둘 다 free
-    if (!prev_alloc && !next_alloc){
-    size = size + GET_SIZE(prev_head) + GET_SIZE(next_head);
-    PUT(HEADER_PTR(PREV_BLOCK_PTR(ptr)), PACK(size, 0));
-    PUT(FOOTER_PTR(NEXT_BLOCK_PTR(ptr)), PACK(size, 0));
-    return PREV_BLOCK_PTR(ptr); // 블록 포인터를 이전 블록으로 옮기기
+
+    // Case 4: 양 옆 둘 다 free
+    {
+        void *prev_bp = PREV_BLOCK_PTR(ptr);
+        unsigned int prev_prev_alloc = GET_PREV_ALLOC(HEADER_PTR(prev_bp));
+        size += GET_SIZE(HEADER_PTR(prev_bp)) + GET_SIZE(next_head);
+        PUT(HEADER_PTR(prev_bp), PACK(size, 0) | prev_prev_alloc);
+        PUT(FOOTER_PTR(prev_bp), PACK(size, 0));
+        return prev_bp;
     }
 }
 /* 힙 크기를 늘리는 메서드. words만큼의 블록을 추가한다. */
@@ -234,12 +239,12 @@ void* extend_heap(size_t words){
     if ((ptr = mem_sbrk(size)) == (void *)-1)
         return NULL;
 
-    // 새 free 블록 헤더/푸터 설정
-    // 기존 에필로그를 덮어 씌운다.
-    PUT(ptr - WSIZE, PACK(size, 0));
+    // 새 free 블록 헤더/푸터 설정 (기존 에필로그 덮어쓰기, PREV_ALLOC 비트 보존)
+    unsigned int prev_alloc_bit = GET_PREV_ALLOC(ptr - WSIZE);
+    PUT(ptr - WSIZE, PACK(size, 0) | prev_alloc_bit);
     PUT(ptr - WSIZE + size - WSIZE, PACK(size, 0));
 
-    // 새 에필로그 헤더
+    // 새 에필로그 헤더 (앞에 free 블록이 오므로 PREV_ALLOC=0)
     PUT(ptr - WSIZE + size, PACK(0, 1));
 
     // 이전 블록이 free였으면 합치기
@@ -257,7 +262,7 @@ void *mm_realloc(void *ptr, size_t size)
     // 요청 size 정렬
     size_t asize;
     if (size <= DSIZE) asize = 2 * DSIZE;
-    else asize = DSIZE * ((size + DSIZE + (DSIZE - 1)) / DSIZE);
+    else asize = DSIZE * ((size + WSIZE + (DSIZE - 1)) / DSIZE);
 
     // 현재 블록의 크기
     size_t cur_size = GET_SIZE(HEADER_PTR(ptr));
@@ -292,11 +297,11 @@ void *mm_realloc(void *ptr, size_t size)
         return ptr;
     }
 
-    // CASE 3: 다음 블록이 할당됨. 새 위치에 malloc 후 복사
-    if (next_alloc == 1){
+    // CASE 3: 나머지 경우 — 새 위치에 malloc 후 복사
+    {
         void *newptr = mm_malloc(size);
         if (newptr == NULL) return NULL;
-        memcpy(newptr, ptr, cur_size);
+        memcpy(newptr, ptr, cur_size - WSIZE); // alloc 블록 footer 없으므로 WSIZE 빼기
         mm_free(ptr);
         return newptr;
     }
